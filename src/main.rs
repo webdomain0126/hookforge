@@ -22,9 +22,15 @@ use tokio::sync::watch;
 use endpoint::NewEndpoint;
 use ratelimit::RateLimiter;
 
+/// The biggest event payload we accept (64 KB).
+const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
+
+/// If this many deliveries are already waiting, new events get "503 too busy".
+const MAX_PENDING: i64 = 10_000;
+
 #[tokio::main]
-async fn main() {   
-     dotenvy::dotenv().ok();
+async fn main() {
+    dotenvy::dotenv().ok();
     let database_url = std::env::var("DATABASE_URL")
         .expect("DATABASE_URL must be set");
 
@@ -128,6 +134,32 @@ async fn create_event(
     State(pool): State<PgPool>,
     Json(event): Json<NewEvent>,
 ) -> ApiResult {
+    // 1. Too big? Reject it before it reaches the database.
+    if event.payload.to_string().len() > MAX_PAYLOAD_BYTES {
+        return Err(api_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload must be at most 64 KB",
+        ));
+    }
+
+    // 2. Too busy? Ask the sender to try again later.
+    let pending: (i64,) =
+        sqlx::query_as("SELECT count(*) FROM deliveries WHERE status = 'pending'")
+            .fetch_one(&pool)
+            .await
+            .map_err(|e| {
+                eprintln!("database error: {e}");
+                api_error(StatusCode::INTERNAL_SERVER_ERROR, "database error")
+            })?;
+
+    if pending.0 >= MAX_PENDING {
+        return Err(api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many pending deliveries, try again later",
+        ));
+    }
+
+    // 3. Save it.
     let row: (i64,) = sqlx::query_as(
         "INSERT INTO deliveries (endpoint_id, payload)
          VALUES ($1, $2)

@@ -1,6 +1,9 @@
 use serde::Deserialize;
 use thiserror::Error;
 
+/// The longest URL we accept (1 KB).
+pub const MAX_URL_LEN: usize = 1024;
+
 /// What a customer sends us when they register a new endpoint.
 #[derive(Debug, Clone, Deserialize)]
 pub struct NewEndpoint {
@@ -15,6 +18,9 @@ pub enum ValidationError {
     #[error("url must start with https://")]
     UrlNotHttps,
 
+    #[error("url must be at most 1024 characters")]
+    UrlTooLong,
+
     #[error("secret must be at least 16 characters")]
     SecretTooShort,
 
@@ -28,6 +34,10 @@ impl NewEndpoint {
     pub fn validate(&self) -> Result<(), ValidationError> {
         if !self.url.starts_with("https://") {
             return Err(ValidationError::UrlNotHttps);
+        }
+
+        if self.url.len() > MAX_URL_LEN {
+            return Err(ValidationError::UrlTooLong);
         }
 
         if self.secret.len() < 16 {
@@ -65,6 +75,13 @@ mod tests {
         let mut ep = good();
         ep.url = "http://example.com/hook".to_string();
         assert_eq!(ep.validate(), Err(ValidationError::UrlNotHttps));
+    }
+
+    #[test]
+    fn very_long_url_is_rejected() {
+        let mut ep = good();
+        ep.url = format!("https://example.com/{}", "a".repeat(2000));
+        assert_eq!(ep.validate(), Err(ValidationError::UrlTooLong));
     }
 
     #[test]
