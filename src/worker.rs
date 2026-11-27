@@ -108,13 +108,49 @@ async fn release(pool: &PgPool, id: i64) {
     }
 }
 
+/// A delivery that can never succeed: record why and mark it dead,
+/// instead of crashing the whole service.
+async fn mark_dead(pool: &PgPool, job: &Job, reason: &str) {
+    if let Err(e) = sqlx::query(
+        "INSERT INTO delivery_attempts (delivery_id, attempt, error, duration_ms)
+         VALUES ($1, $2, $3, 0)",
+    )
+    .bind(job.id)
+    .bind(job.attempts)
+    .bind(reason)
+    .execute(pool)
+    .await
+    {
+        eprintln!("worker: could not log attempt for delivery {}: {e}", job.id);
+    }
+
+    if let Err(e) = sqlx::query("UPDATE deliveries SET status = 'dead' WHERE id = $1")
+        .bind(job.id)
+        .execute(pool)
+        .await
+    {
+        eprintln!("worker: could not mark delivery {} dead: {e}", job.id);
+    }
+
+    println!("delivery {} -> dead: {reason}", job.id);
+}
+
 /// Signs and sends the payload, logs the attempt, and decides what happens next.
 async fn deliver(pool: &PgPool, client: &reqwest::Client, job: Job) {
-    let body = serde_json::to_vec(&job.payload).expect("JSON is always serializable");
-    let timestamp = chrono::Utc::now().timestamp();
-    let sig = signature::sign(&job.secret, timestamp, &body);
+    // 1. Prepare the body and signature. If either fails, only THIS delivery dies.
+    let Ok(body) = serde_json::to_vec(&job.payload) else {
+        mark_dead(pool, &job, "payload could not be turned into JSON").await;
+        return;
+    };
 
-    // 1. Send it, and time how long it takes.
+    let timestamp = chrono::Utc::now().timestamp();
+
+    let Some(sig) = signature::sign(&job.secret, timestamp, &body) else {
+        mark_dead(pool, &job, "payload could not be signed").await;
+        return;
+    };
+
+    // 2. Send it, and time how long it takes.
     let started = Instant::now();
     let result = client
         .post(&job.url)
@@ -126,7 +162,7 @@ async fn deliver(pool: &PgPool, client: &reqwest::Client, job: Job) {
         .await;
     let duration_ms = started.elapsed().as_millis() as i32;
 
-    // 2. Work out what happened.
+    // 3. Work out what happened.
     let (ok, status_code, error): (bool, Option<i32>, Option<String>) = match result {
         Ok(resp) => {
             let code = resp.status().as_u16() as i32;
@@ -137,7 +173,7 @@ async fn deliver(pool: &PgPool, client: &reqwest::Client, job: Job) {
         Err(e) => (false, None, Some(e.to_string())),
     };
 
-    // 3. Write it in the attempt log.
+    // 4. Write it in the attempt log.
     if let Err(e) = sqlx::query(
         "INSERT INTO delivery_attempts (delivery_id, attempt, status_code, error, duration_ms)
          VALUES ($1, $2, $3, $4, $5)",
@@ -153,7 +189,7 @@ async fn deliver(pool: &PgPool, client: &reqwest::Client, job: Job) {
         eprintln!("worker: could not log attempt for delivery {}: {e}", job.id);
     }
 
-    // 4. Delivered, dead, or retry later?
+    // 5. Delivered, dead, or retry later?
     let (outcome, update) = if ok {
         (
             "delivered".to_string(),

@@ -4,16 +4,15 @@ use sha2::Sha256;
 type HmacSha256 = Hmac<Sha256>;
 
 /// Signs "timestamp.body" with the endpoint's secret.
-/// Returns the signature as hex text, e.g. "a3f91c...".
-pub fn sign(secret: &str, timestamp: i64, body: &[u8]) -> String {
-    let mut mac = HmacSha256::new_from_slice(secret.as_bytes())
-        .expect("HMAC accepts keys of any length");
+/// Returns the signature as hex text, or None if signing fails.
+pub fn sign(secret: &str, timestamp: i64, body: &[u8]) -> Option<String> {
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).ok()?;
 
     mac.update(timestamp.to_string().as_bytes());
     mac.update(b".");
     mac.update(body);
 
-    hex::encode(mac.finalize().into_bytes())
+    Some(hex::encode(mac.finalize().into_bytes()))
 }
 
 #[cfg(test)]
