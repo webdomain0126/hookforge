@@ -17,7 +17,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::{postgres::PgPoolOptions, PgPool};
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 use tracing::{error, info, warn};
 
 use endpoint::NewEndpoint;
@@ -28,6 +28,14 @@ const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
 
 /// If this many deliveries are already waiting, new events get "503 too busy".
 const MAX_PENDING: i64 = 10_000;
+
+/// Everything the API handlers need.
+#[derive(Clone)]
+struct AppState {
+    pool: PgPool,
+    /// The doorbell: rung after each new event, so a sleeping worker wakes up.
+    wake: Arc<Notify>,
+}
 
 #[tokio::main]
 async fn main() {
@@ -48,8 +56,9 @@ async fn main() {
     // A switch every worker watches. false = keep working, true = stop.
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-    // One rate limiter, shared by all workers.
+    // One rate limiter and one doorbell, shared by all workers.
     let limiter = Arc::new(RateLimiter::new());
+    let wake = Arc::new(Notify::new());
 
     let mut workers = Vec::new();
     for worker_id in 1..=4 {
@@ -57,16 +66,19 @@ async fn main() {
             worker_id,
             pool.clone(),
             limiter.clone(),
+            wake.clone(),
             shutdown_rx.clone(),
         )));
     }
     tokio::spawn(reaper::run(pool.clone()));
 
+    let state = AppState { pool, wake };
+
     let app = Router::new()
         .route("/health", get(health))
         .route("/endpoints", post(create_endpoint))
         .route("/events", post(create_event))
-        .with_state(pool);
+        .with_state(state);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:3000")
         .await
@@ -103,7 +115,7 @@ fn api_error(status: StatusCode, message: &str) -> (StatusCode, Json<Value>) {
 }
 
 async fn create_endpoint(
-    State(pool): State<PgPool>,
+    State(state): State<AppState>,
     Json(new): Json<NewEndpoint>,
 ) -> ApiResult {
     if let Err(e) = new.validate() {
@@ -119,7 +131,7 @@ async fn create_endpoint(
     .bind(&new.url)
     .bind(&new.secret)
     .bind(new.max_per_second as i32)
-    .fetch_one(&pool)
+    .fetch_one(&state.pool)
     .await
     .map_err(|e| {
         error!(error = %e, "database error while saving endpoint");
@@ -138,7 +150,7 @@ struct NewEvent {
 }
 
 async fn create_event(
-    State(pool): State<PgPool>,
+    State(state): State<AppState>,
     Json(event): Json<NewEvent>,
 ) -> ApiResult {
     // 1. Too big? Reject it before it reaches the database.
@@ -154,7 +166,7 @@ async fn create_event(
     // 2. Too busy? Ask the sender to try again later.
     let pending: (i64,) =
         sqlx::query_as("SELECT count(*) FROM deliveries WHERE status = 'pending'")
-            .fetch_one(&pool)
+            .fetch_one(&state.pool)
             .await
             .map_err(|e| {
                 error!(error = %e, "database error while counting pending deliveries");
@@ -177,7 +189,7 @@ async fn create_event(
     )
     .bind(event.endpoint_id)
     .bind(&event.payload)
-    .fetch_one(&pool)
+    .fetch_one(&state.pool)
     .await
     .map_err(|e| {
         let missing_endpoint = e
@@ -193,6 +205,9 @@ async fn create_event(
             api_error(StatusCode::INTERNAL_SERVER_ERROR, "database error")
         }
     })?;
+
+    // 4. Ring the doorbell, so a sleeping worker picks it up right away.
+    state.wake.notify_one();
 
     info!(delivery_id = row.0, endpoint_id = event.endpoint_id, size, "event accepted");
     Ok((

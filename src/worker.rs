@@ -3,10 +3,13 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use sqlx::PgPool;
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 use tracing::{error, info, warn};
 
 use crate::{ratelimit::RateLimiter, retry, signature};
+
+/// When there is no work, check again at least this often (for scheduled retries).
+const IDLE_POLL: Duration = Duration::from_secs(5);
 
 /// One claimed delivery, ready to send.
 struct Job {
@@ -24,7 +27,8 @@ pub async fn run(
     worker_id: u32,
     pool: PgPool,
     limiter: Arc<RateLimiter>,
-    shutdown: watch::Receiver<bool>,
+    wake: Arc<Notify>,
+    mut shutdown: watch::Receiver<bool>,
 ) {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
@@ -55,7 +59,15 @@ pub async fn run(
                 info!(worker_id, delivery_id = job.id, attempt = job.attempts, "delivery claimed");
                 deliver(&pool, &client, job).await;
             }
-            Ok(None) => tokio::time::sleep(Duration::from_secs(1)).await,
+            Ok(None) => {
+                // Nothing to do right now. Sleep until one of these happens:
+                // the doorbell rings (new event), shutdown starts, or 5 seconds pass.
+                tokio::select! {
+                    _ = wake.notified() => {}
+                    _ = shutdown.changed() => {}
+                    _ = tokio::time::sleep(IDLE_POLL) => {}
+                }
+            }
             Err(e) => {
                 error!(worker_id, error = %e, "claim failed");
                 tokio::time::sleep(Duration::from_secs(1)).await;
