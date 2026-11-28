@@ -1,10 +1,11 @@
 use std::time::Duration;
 
 use sqlx::PgPool;
+use tracing::{error, info, warn};
 
 /// Every 10 seconds, puts stuck 'delivering' messages back to 'pending'.
 pub async fn run(pool: PgPool) {
-    println!("reaper started");
+    info!("reaper started");
 
     loop {
         tokio::time::sleep(Duration::from_secs(10)).await;
@@ -20,10 +21,10 @@ pub async fn run(pool: PgPool) {
 
         match result {
             Ok(r) if r.rows_affected() > 0 => {
-                println!("reaper: recovered {} stuck deliveries", r.rows_affected());
+                warn!(recovered = r.rows_affected(), "reaper recovered stuck deliveries");
             }
             Ok(_) => {}
-            Err(e) => eprintln!("reaper: {e}"),
+            Err(e) => error!(error = %e, "reaper query failed"),
         }
     }
 }

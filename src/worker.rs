@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use sqlx::PgPool;
 use tokio::sync::watch;
+use tracing::{error, info, warn};
 
 use crate::{ratelimit::RateLimiter, retry, signature};
 
@@ -30,11 +31,11 @@ pub async fn run(
         .build()
         .expect("could not build HTTP client");
 
-    println!("worker {worker_id} started");
+    info!(worker_id, "worker started");
 
     loop {
         if *shutdown.borrow() {
-            println!("worker {worker_id} stopped");
+            info!(worker_id, "worker stopped");
             return;
         }
 
@@ -43,16 +44,20 @@ pub async fn run(
                 // Too many sends to this endpoint this second? Put it back for later.
                 if !limiter.try_acquire(job.endpoint_id, job.max_per_second as u32) {
                     release(&pool, job.id).await;
-                    println!("delivery {} -> rate limited, retry in 1s", job.id);
+                    info!(
+                        delivery_id = job.id,
+                        endpoint_id = job.endpoint_id,
+                        "rate limited, retry in 1s"
+                    );
                     continue;
                 }
 
-                println!("worker {worker_id} claimed delivery {}", job.id);
+                info!(worker_id, delivery_id = job.id, attempt = job.attempts, "delivery claimed");
                 deliver(&pool, &client, job).await;
             }
             Ok(None) => tokio::time::sleep(Duration::from_secs(1)).await,
             Err(e) => {
-                eprintln!("worker: claim failed: {e}");
+                error!(worker_id, error = %e, "claim failed");
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         }
@@ -104,7 +109,7 @@ async fn release(pool: &PgPool, id: i64) {
     .execute(pool)
     .await
     {
-        eprintln!("worker: could not release delivery {id}: {e}");
+        error!(delivery_id = id, error = %e, "could not release delivery");
     }
 }
 
@@ -121,7 +126,7 @@ async fn mark_dead(pool: &PgPool, job: &Job, reason: &str) {
     .execute(pool)
     .await
     {
-        eprintln!("worker: could not log attempt for delivery {}: {e}", job.id);
+        error!(delivery_id = job.id, error = %e, "could not log attempt");
     }
 
     if let Err(e) = sqlx::query("UPDATE deliveries SET status = 'dead' WHERE id = $1")
@@ -129,10 +134,10 @@ async fn mark_dead(pool: &PgPool, job: &Job, reason: &str) {
         .execute(pool)
         .await
     {
-        eprintln!("worker: could not mark delivery {} dead: {e}", job.id);
+        error!(delivery_id = job.id, error = %e, "could not mark delivery dead");
     }
 
-    println!("delivery {} -> dead: {reason}", job.id);
+    error!(delivery_id = job.id, reason, "delivery dead");
 }
 
 /// Signs and sends the payload, logs the attempt, and decides what happens next.
@@ -186,37 +191,46 @@ async fn deliver(pool: &PgPool, client: &reqwest::Client, job: Job) {
     .execute(pool)
     .await
     {
-        eprintln!("worker: could not log attempt for delivery {}: {e}", job.id);
+        error!(delivery_id = job.id, error = %e, "could not log attempt");
     }
 
-    // 5. Delivered, dead, or retry later?
-    let (outcome, update) = if ok {
-        (
-            "delivered".to_string(),
-            sqlx::query("UPDATE deliveries SET status = 'delivered' WHERE id = $1").bind(job.id),
-        )
+    // 5. Delivered, dead, or retry later? Log it with all the details.
+    let update = if ok {
+        info!(
+            delivery_id = job.id,
+            attempt = job.attempts,
+            status_code = ?status_code,
+            duration_ms,
+            "delivered"
+        );
+        sqlx::query("UPDATE deliveries SET status = 'delivered' WHERE id = $1").bind(job.id)
     } else if retry::after_failure(job.attempts).is_terminal() {
-        (
-            format!("dead after {} attempts", job.attempts),
-            sqlx::query("UPDATE deliveries SET status = 'dead' WHERE id = $1").bind(job.id),
-        )
+        error!(
+            delivery_id = job.id,
+            attempts = job.attempts,
+            error = ?error,
+            "delivery dead after max attempts"
+        );
+        sqlx::query("UPDATE deliveries SET status = 'dead' WHERE id = $1").bind(job.id)
     } else {
         let wait = retry::backoff(job.attempts);
-        (
-            format!("failed, retry in {}s", wait.as_secs()),
-            sqlx::query(
-                "UPDATE deliveries
-                 SET status = 'pending', next_attempt_at = now() + make_interval(secs => $2)
-                 WHERE id = $1",
-            )
-            .bind(job.id)
-            .bind(wait.as_secs() as f64),
+        warn!(
+            delivery_id = job.id,
+            attempt = job.attempts,
+            error = ?error,
+            retry_in_secs = wait.as_secs(),
+            "delivery failed, will retry"
+        );
+        sqlx::query(
+            "UPDATE deliveries
+             SET status = 'pending', next_attempt_at = now() + make_interval(secs => $2)
+             WHERE id = $1",
         )
+        .bind(job.id)
+        .bind(wait.as_secs() as f64)
     };
 
     if let Err(e) = update.execute(pool).await {
-        eprintln!("worker: could not update delivery {}: {e}", job.id);
+        error!(delivery_id = job.id, error = %e, "could not update delivery");
     }
-
-    println!("delivery {} -> {outcome}", job.id);
 }

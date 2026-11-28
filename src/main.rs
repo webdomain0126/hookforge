@@ -18,6 +18,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::{postgres::PgPoolOptions, PgPool};
 use tokio::sync::watch;
+use tracing::{error, info, warn};
 
 use endpoint::NewEndpoint;
 use ratelimit::RateLimiter;
@@ -31,6 +32,10 @@ const MAX_PENDING: i64 = 10_000;
 #[tokio::main]
 async fn main() {
     dotenvy::dotenv().ok();
+
+    // Turn on structured logging: time, level and details on every line.
+    tracing_subscriber::fmt::init();
+
     let database_url = std::env::var("DATABASE_URL")
         .expect("DATABASE_URL must be set");
 
@@ -67,13 +72,13 @@ async fn main() {
         .await
         .expect("could not use port 3000");
 
-    println!("HookForge listening on http://127.0.0.1:3000");
+    info!(address = "http://127.0.0.1:3000", "HookForge listening");
 
     // Run until Ctrl + C is pressed.
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
             tokio::signal::ctrl_c().await.expect("could not listen for Ctrl+C");
-            println!("shutting down: finishing current deliveries...");
+            info!("shutting down: finishing current deliveries");
         })
         .await
         .expect("server error");
@@ -84,7 +89,7 @@ async fn main() {
         let _ = w.await;
     }
 
-    println!("all workers stopped. bye!");
+    info!("all workers stopped, bye");
 }
 
 async fn health() -> &'static str {
@@ -102,6 +107,7 @@ async fn create_endpoint(
     Json(new): Json<NewEndpoint>,
 ) -> ApiResult {
     if let Err(e) = new.validate() {
+        warn!(reason = %e, "endpoint rejected");
         return Err(api_error(StatusCode::BAD_REQUEST, &e.to_string()));
     }
 
@@ -116,10 +122,11 @@ async fn create_endpoint(
     .fetch_one(&pool)
     .await
     .map_err(|e| {
-        eprintln!("database error: {e}");
+        error!(error = %e, "database error while saving endpoint");
         api_error(StatusCode::INTERNAL_SERVER_ERROR, "database error")
     })?;
 
+    info!(endpoint_id = row.0, url = %new.url, "endpoint registered");
     Ok((StatusCode::CREATED, Json(json!({ "id": row.0 }))))
 }
 
@@ -135,7 +142,9 @@ async fn create_event(
     Json(event): Json<NewEvent>,
 ) -> ApiResult {
     // 1. Too big? Reject it before it reaches the database.
-    if event.payload.to_string().len() > MAX_PAYLOAD_BYTES {
+    let size = event.payload.to_string().len();
+    if size > MAX_PAYLOAD_BYTES {
+        warn!(endpoint_id = event.endpoint_id, size, "event rejected: payload too large");
         return Err(api_error(
             StatusCode::PAYLOAD_TOO_LARGE,
             "payload must be at most 64 KB",
@@ -148,11 +157,12 @@ async fn create_event(
             .fetch_one(&pool)
             .await
             .map_err(|e| {
-                eprintln!("database error: {e}");
+                error!(error = %e, "database error while counting pending deliveries");
                 api_error(StatusCode::INTERNAL_SERVER_ERROR, "database error")
             })?;
 
     if pending.0 >= MAX_PENDING {
+        warn!(pending = pending.0, "event rejected: too many pending deliveries");
         return Err(api_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "too many pending deliveries, try again later",
@@ -176,13 +186,15 @@ async fn create_event(
             .unwrap_or(false);
 
         if missing_endpoint {
+            warn!(endpoint_id = event.endpoint_id, "event rejected: endpoint not found");
             api_error(StatusCode::NOT_FOUND, "endpoint not found")
         } else {
-            eprintln!("database error: {e}");
+            error!(error = %e, "database error while saving event");
             api_error(StatusCode::INTERNAL_SERVER_ERROR, "database error")
         }
     })?;
 
+    info!(delivery_id = row.0, endpoint_id = event.endpoint_id, size, "event accepted");
     Ok((
         StatusCode::ACCEPTED,
         Json(json!({ "delivery_id": row.0, "status": "pending" })),
