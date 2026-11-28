@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 use sqlx::{postgres::PgPoolOptions, PgPool};
 use tokio::sync::{watch, Notify};
 use tracing::{error, info, warn};
+use uuid::Uuid;
 
 use endpoint::NewEndpoint;
 use ratelimit::RateLimiter;
@@ -123,7 +124,7 @@ async fn create_endpoint(
         return Err(api_error(StatusCode::BAD_REQUEST, &e.to_string()));
     }
 
-    let row: (i64,) = sqlx::query_as(
+    let row: (Uuid,) = sqlx::query_as(
         "INSERT INTO endpoints (url, secret, max_per_second)
          VALUES ($1, $2, $3)
          RETURNING id",
@@ -138,14 +139,14 @@ async fn create_endpoint(
         api_error(StatusCode::INTERNAL_SERVER_ERROR, "database error")
     })?;
 
-    info!(endpoint_id = row.0, url = %new.url, "endpoint registered");
+    info!(endpoint_id = %row.0, url = %new.url, "endpoint registered");
     Ok((StatusCode::CREATED, Json(json!({ "id": row.0 }))))
 }
 
 /// What an app sends when it wants a message delivered.
 #[derive(Deserialize)]
 struct NewEvent {
-    endpoint_id: i64,
+    endpoint_id: Uuid,
     payload: Value,
 }
 
@@ -156,7 +157,7 @@ async fn create_event(
     // 1. Too big? Reject it before it reaches the database.
     let size = event.payload.to_string().len();
     if size > MAX_PAYLOAD_BYTES {
-        warn!(endpoint_id = event.endpoint_id, size, "event rejected: payload too large");
+        warn!(endpoint_id = %event.endpoint_id, size, "event rejected: payload too large");
         return Err(api_error(
             StatusCode::PAYLOAD_TOO_LARGE,
             "payload must be at most 64 KB",
@@ -182,7 +183,7 @@ async fn create_event(
     }
 
     // 3. Save it.
-    let row: (i64,) = sqlx::query_as(
+    let row: (Uuid,) = sqlx::query_as(
         "INSERT INTO deliveries (endpoint_id, payload)
          VALUES ($1, $2)
          RETURNING id",
@@ -198,7 +199,7 @@ async fn create_event(
             .unwrap_or(false);
 
         if missing_endpoint {
-            warn!(endpoint_id = event.endpoint_id, "event rejected: endpoint not found");
+            warn!(endpoint_id = %event.endpoint_id, "event rejected: endpoint not found");
             api_error(StatusCode::NOT_FOUND, "endpoint not found")
         } else {
             error!(error = %e, "database error while saving event");
@@ -209,7 +210,7 @@ async fn create_event(
     // 4. Ring the doorbell, so a sleeping worker picks it up right away.
     state.wake.notify_one();
 
-    info!(delivery_id = row.0, endpoint_id = event.endpoint_id, size, "event accepted");
+    info!(delivery_id = %row.0, endpoint_id = %event.endpoint_id, size, "event accepted");
     Ok((
         StatusCode::ACCEPTED,
         Json(json!({ "delivery_id": row.0, "status": "pending" })),
