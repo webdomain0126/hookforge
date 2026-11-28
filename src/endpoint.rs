@@ -4,6 +4,10 @@ use thiserror::Error;
 /// The longest URL we accept (1 KB).
 pub const MAX_URL_LEN: usize = 1024;
 
+/// Secret length limits. 64 characters fits a 256-bit secret written as hex.
+pub const MIN_SECRET_LEN: usize = 16;
+pub const MAX_SECRET_LEN: usize = 64;
+
 /// What a customer sends us when they register a new endpoint.
 #[derive(Debug, Clone, Deserialize)]
 pub struct NewEndpoint {
@@ -24,6 +28,9 @@ pub enum ValidationError {
     #[error("secret must be at least 16 characters")]
     SecretTooShort,
 
+    #[error("secret must be at most 64 characters")]
+    SecretTooLong,
+
     #[error("max_per_second must be between 1 and 1000")]
     RateOutOfRange,
 }
@@ -40,8 +47,12 @@ impl NewEndpoint {
             return Err(ValidationError::UrlTooLong);
         }
 
-        if self.secret.len() < 16 {
+        if self.secret.len() < MIN_SECRET_LEN {
             return Err(ValidationError::SecretTooShort);
+        }
+
+        if self.secret.len() > MAX_SECRET_LEN {
+            return Err(ValidationError::SecretTooLong);
         }
 
         if self.max_per_second < 1 || self.max_per_second > 1000 {
@@ -89,6 +100,13 @@ mod tests {
         let mut ep = good();
         ep.secret = "abc".to_string();
         assert_eq!(ep.validate(), Err(ValidationError::SecretTooShort));
+    }
+
+    #[test]
+    fn very_long_secret_is_rejected() {
+        let mut ep = good();
+        ep.secret = "a".repeat(65);
+        assert_eq!(ep.validate(), Err(ValidationError::SecretTooLong));
     }
 
     #[test]
