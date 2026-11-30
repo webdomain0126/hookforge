@@ -9,7 +9,7 @@ mod worker;
 use std::sync::Arc;
 
 use axum::{
-      extract::{DefaultBodyLimit, State},
+    extract::{DefaultBodyLimit, State},
     http::StatusCode,
     routing::{get, post},
     Json, Router,
@@ -160,7 +160,8 @@ async fn create_endpoint(
         return Err(api_error(StatusCode::BAD_REQUEST, &e.to_string()));
     }
 
-    let row: (Uuid,) = sqlx::query_as(
+    // One value comes back (the new id), so query_scalar gives it directly.
+    let id: Uuid = sqlx::query_scalar(
         "INSERT INTO endpoints (url, secret, max_per_second)
          VALUES ($1, $2, $3)
          RETURNING id",
@@ -175,8 +176,8 @@ async fn create_endpoint(
         api_error(StatusCode::INTERNAL_SERVER_ERROR, "database error")
     })?;
 
-    info!(endpoint_id = %row.0, url = %new.url, "endpoint registered");
-    Ok((StatusCode::CREATED, Json(json!({ "id": row.0 }))))
+    info!(endpoint_id = %id, url = %new.url, "endpoint registered");
+    Ok((StatusCode::CREATED, Json(json!({ "id": id }))))
 }
 
 /// What an app sends when it wants a message delivered.
@@ -201,8 +202,8 @@ async fn create_event(
     }
 
     // 2. Too busy? Ask the sender to try again later.
-    let pending: (i64,) =
-        sqlx::query_as("SELECT count(*) FROM deliveries WHERE status = 'pending'")
+    let pending: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM deliveries WHERE status = 'pending'")
             .fetch_one(&state.pool)
             .await
             .map_err(|e| {
@@ -210,8 +211,8 @@ async fn create_event(
                 api_error(StatusCode::INTERNAL_SERVER_ERROR, "database error")
             })?;
 
-    if pending.0 >= MAX_PENDING {
-        warn!(pending = pending.0, "event rejected: too many pending deliveries");
+    if pending >= MAX_PENDING {
+        warn!(pending, "event rejected: too many pending deliveries");
         return Err(api_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "too many pending deliveries, try again later",
@@ -219,7 +220,7 @@ async fn create_event(
     }
 
     // 3. Save it.
-    let row: (Uuid,) = sqlx::query_as(
+    let id: Uuid = sqlx::query_scalar(
         "INSERT INTO deliveries (endpoint_id, payload)
          VALUES ($1, $2)
          RETURNING id",
@@ -246,9 +247,9 @@ async fn create_event(
     // 4. Ring the doorbell, so a sleeping worker picks it up right away.
     state.wake.notify_one();
 
-    info!(delivery_id = %row.0, endpoint_id = %event.endpoint_id, size, "event accepted");
+    info!(delivery_id = %id, endpoint_id = %event.endpoint_id, size, "event accepted");
     Ok((
         StatusCode::ACCEPTED,
-        Json(json!({ "delivery_id": row.0, "status": "pending" })),
+        Json(json!({ "delivery_id": id, "status": "pending" })),
     ))
 }

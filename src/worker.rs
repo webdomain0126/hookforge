@@ -12,7 +12,8 @@ use crate::{ratelimit::RateLimiter, retry, signature};
 /// When there is no work, check again at least this often (for scheduled retries).
 const IDLE_POLL: Duration = Duration::from_secs(5);
 
-/// One claimed delivery, ready to send.
+/// One claimed delivery, ready to send. SQLx fills it by column name.
+#[derive(sqlx::FromRow)]
 struct Job {
     id: Uuid,
     attempts: i32,
@@ -79,7 +80,7 @@ pub async fn run(
 
 /// Finds one due delivery and marks it 'delivering' so no other worker takes it.
 async fn claim_one(pool: &PgPool) -> Result<Option<Job>, sqlx::Error> {
-    let row: Option<(Uuid, i32, Uuid, String, String, i32, Value)> = sqlx::query_as(
+    sqlx::query_as::<_, Job>(
         "WITH next AS (
              SELECT id FROM deliveries
              WHERE status = 'pending' AND next_attempt_at <= now()
@@ -95,19 +96,7 @@ async fn claim_one(pool: &PgPool) -> Result<Option<Job>, sqlx::Error> {
          RETURNING d.id, d.attempts, d.endpoint_id, e.url, e.secret, e.max_per_second, d.payload",
     )
     .fetch_optional(pool)
-    .await?;
-
-    Ok(row.map(
-        |(id, attempts, endpoint_id, url, secret, max_per_second, payload)| Job {
-            id,
-            attempts,
-            endpoint_id,
-            url,
-            secret,
-            max_per_second,
-            payload,
-        },
-    ))
+    .await
 }
 
 /// Gives a claimed delivery back without counting it as an attempt.
