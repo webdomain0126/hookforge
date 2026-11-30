@@ -1,13 +1,14 @@
 use std::time::Duration;
 
-use sqlx::PgPool;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
+use crate::store::PgStore;
+
 /// Every 10 seconds, puts stuck 'delivering' messages back to 'pending'.
 /// Stops cleanly when shutdown starts.
-pub async fn run(pool: PgPool, shutdown: CancellationToken) {
+pub async fn run(store: PgStore, shutdown: CancellationToken) {
     info!("reaper started");
 
     // Ticks every 10 seconds, no matter how long each check takes.
@@ -24,20 +25,9 @@ pub async fn run(pool: PgPool, shutdown: CancellationToken) {
             }
         }
 
-        let result = sqlx::query(
-            "UPDATE deliveries
-             SET status = 'pending', locked_until = NULL
-             WHERE status = 'delivering'
-               AND (locked_until IS NULL OR locked_until < now())",
-        )
-        .execute(&pool)
-        .await;
-
-        match result {
-            Ok(r) if r.rows_affected() > 0 => {
-                warn!(recovered = r.rows_affected(), "reaper recovered stuck deliveries");
-            }
-            Ok(_) => {}
+        match store.reap_stuck().await {
+            Ok(0) => {}
+            Ok(recovered) => warn!(recovered, "reaper recovered stuck deliveries"),
             Err(e) => error!(error = %e, "reaper query failed"),
         }
     }

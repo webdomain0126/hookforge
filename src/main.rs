@@ -4,6 +4,7 @@ mod ratelimit;
 mod reaper;
 mod retry;
 mod signature;
+mod store;
 mod worker;
 
 use std::sync::Arc;
@@ -16,7 +17,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sqlx::{postgres::PgPoolOptions, PgPool};
+use sqlx::postgres::PgPoolOptions;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
@@ -24,6 +25,7 @@ use uuid::Uuid;
 
 use endpoint::NewEndpoint;
 use ratelimit::RateLimiter;
+use store::{CreateDeliveryError, PgStore};
 
 /// The biggest event payload we accept (64 KB).
 const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
@@ -41,7 +43,7 @@ const DEFAULT_ADDR: &str = "127.0.0.1:3000";
 /// Everything the API handlers need.
 #[derive(Clone)]
 struct AppState {
-    pool: PgPool,
+    store: PgStore,
     /// The doorbell: rung after each new event, so a sleeping worker wakes up.
     wake: Arc<Notify>,
 }
@@ -65,6 +67,9 @@ async fn main() {
         .await
         .expect("could not connect to PostgreSQL");
 
+    // The storekeeper: every database query goes through it.
+    let store = PgStore::new(pool);
+
     // One token for "please stop". Every background task gets a copy.
     let shutdown = CancellationToken::new();
 
@@ -76,15 +81,15 @@ async fn main() {
     for worker_id in 1..=4 {
         tasks.push(tokio::spawn(worker::run(
             worker_id,
-            pool.clone(),
+            store.clone(),
             limiter.clone(),
             wake.clone(),
             shutdown.clone(),
         )));
     }
-    tasks.push(tokio::spawn(reaper::run(pool.clone(), shutdown.clone())));
+    tasks.push(tokio::spawn(reaper::run(store.clone(), shutdown.clone())));
 
-    let state = AppState { pool, wake };
+    let state = AppState { store, wake };
 
     let app = Router::new()
         .route("/health", get(health))
@@ -161,18 +166,7 @@ async fn create_endpoint(
         return Err(api_error(StatusCode::BAD_REQUEST, &e.to_string()));
     }
 
-    // One value comes back (the new id), so query_scalar gives it directly.
-    let id: Uuid = sqlx::query_scalar(
-        "INSERT INTO endpoints (url, secret, max_per_second)
-         VALUES ($1, $2, $3)
-         RETURNING id",
-    )
-    .bind(&new.url)
-    .bind(&new.secret)
-    .bind(new.max_per_second as i32)
-    .fetch_one(&state.pool)
-    .await
-    .map_err(|e| {
+    let id = state.store.create_endpoint(&new).await.map_err(|e| {
         error!(error = %e, "database error while saving endpoint");
         api_error(StatusCode::INTERNAL_SERVER_ERROR, "database error")
     })?;
@@ -203,14 +197,10 @@ async fn create_event(
     }
 
     // 2. Too busy? Ask the sender to try again later.
-    let pending: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM deliveries WHERE status = 'pending'")
-            .fetch_one(&state.pool)
-            .await
-            .map_err(|e| {
-                error!(error = %e, "database error while counting pending deliveries");
-                api_error(StatusCode::INTERNAL_SERVER_ERROR, "database error")
-            })?;
+    let pending = state.store.count_pending().await.map_err(|e| {
+        error!(error = %e, "database error while counting pending deliveries");
+        api_error(StatusCode::INTERNAL_SERVER_ERROR, "database error")
+    })?;
 
     if pending >= MAX_PENDING {
         warn!(pending, "event rejected: too many pending deliveries");
@@ -221,29 +211,20 @@ async fn create_event(
     }
 
     // 3. Save it.
-    let id: Uuid = sqlx::query_scalar(
-        "INSERT INTO deliveries (endpoint_id, payload)
-         VALUES ($1, $2)
-         RETURNING id",
-    )
-    .bind(event.endpoint_id)
-    .bind(&event.payload)
-    .fetch_one(&state.pool)
-    .await
-    .map_err(|e| {
-        let missing_endpoint = e
-            .as_database_error()
-            .map(|d| d.is_foreign_key_violation())
-            .unwrap_or(false);
-
-        if missing_endpoint {
-            warn!(endpoint_id = %event.endpoint_id, "event rejected: endpoint not found");
-            api_error(StatusCode::NOT_FOUND, "endpoint not found")
-        } else {
-            error!(error = %e, "database error while saving event");
-            api_error(StatusCode::INTERNAL_SERVER_ERROR, "database error")
-        }
-    })?;
+    let id = state
+        .store
+        .create_delivery(event.endpoint_id, &event.payload)
+        .await
+        .map_err(|e| match e {
+            CreateDeliveryError::EndpointNotFound => {
+                warn!(endpoint_id = %event.endpoint_id, "event rejected: endpoint not found");
+                api_error(StatusCode::NOT_FOUND, "endpoint not found")
+            }
+            CreateDeliveryError::Database(e) => {
+                error!(error = %e, "database error while saving event");
+                api_error(StatusCode::INTERNAL_SERVER_ERROR, "database error")
+            }
+        })?;
 
     // 4. Ring the doorbell, so a sleeping worker picks it up right away.
     state.wake.notify_one();
