@@ -30,6 +30,9 @@ const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
 /// If this many deliveries are already waiting, new events get "503 too busy".
 const MAX_PENDING: i64 = 10_000;
 
+/// Where the API listens if HOOKFORGE_ADDR is not set.
+const DEFAULT_ADDR: &str = "127.0.0.1:3000";
+
 /// Everything the API handlers need.
 #[derive(Clone)]
 struct AppState {
@@ -48,22 +51,25 @@ async fn main() {
     let database_url = std::env::var("DATABASE_URL")
         .expect("DATABASE_URL must be set");
 
+    // The address comes from the environment, with a safe default.
+    let addr = std::env::var("HOOKFORGE_ADDR").unwrap_or_else(|_| DEFAULT_ADDR.to_string());
+
     let pool = PgPoolOptions::new()
         .max_connections(10)
         .connect(&database_url)
         .await
         .expect("could not connect to PostgreSQL");
 
-    // A switch every worker watches. false = keep working, true = stop.
+    // A switch every background task watches. false = keep working, true = stop.
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     // One rate limiter and one doorbell, shared by all workers.
     let limiter = Arc::new(RateLimiter::new());
     let wake = Arc::new(Notify::new());
 
-    let mut workers = Vec::new();
+    let mut tasks = Vec::new();
     for worker_id in 1..=4 {
-        workers.push(tokio::spawn(worker::run(
+        tasks.push(tokio::spawn(worker::run(
             worker_id,
             pool.clone(),
             limiter.clone(),
@@ -71,7 +77,7 @@ async fn main() {
             shutdown_rx.clone(),
         )));
     }
-    tokio::spawn(reaper::run(pool.clone()));
+    tasks.push(tokio::spawn(reaper::run(pool.clone(), shutdown_rx.clone())));
 
     let state = AppState { pool, wake };
 
@@ -81,28 +87,53 @@ async fn main() {
         .route("/events", post(create_event))
         .with_state(state);
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:3000")
+    let listener = tokio::net::TcpListener::bind(&addr)
         .await
-        .expect("could not use port 3000");
+        .expect("could not bind the server address");
 
-    info!(address = "http://127.0.0.1:3000", "HookForge listening");
+    info!(address = %addr, "HookForge listening");
 
-    // Run until Ctrl + C is pressed.
+    // Run until Ctrl + C (or SIGTERM from Docker) arrives.
     axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            tokio::signal::ctrl_c().await.expect("could not listen for Ctrl+C");
-            info!("shutting down: finishing current deliveries");
-        })
+        .with_graceful_shutdown(shutdown_signal())
         .await
         .expect("server error");
 
-    // Flip the switch, then wait for every worker to finish.
+    // Flip the switch, then wait for every worker AND the reaper to finish.
     let _ = shutdown_tx.send(true);
-    for w in workers {
-        let _ = w.await;
+    for t in tasks {
+        let _ = t.await;
     }
 
-    info!("all workers stopped, bye");
+    info!("all background tasks stopped, bye");
+}
+
+/// Waits for Ctrl + C, or SIGTERM (what Docker sends when stopping a container).
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("could not listen for Ctrl+C");
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("could not listen for SIGTERM")
+            .recv()
+            .await;
+    };
+
+    // Windows has no SIGTERM, so here we only wait for Ctrl + C.
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+
+    info!("shutting down: finishing current deliveries");
 }
 
 async fn health() -> &'static str {

@@ -1,14 +1,28 @@
 use std::time::Duration;
 
 use sqlx::PgPool;
+use tokio::sync::watch;
+use tokio::time::MissedTickBehavior;
 use tracing::{error, info, warn};
 
 /// Every 10 seconds, puts stuck 'delivering' messages back to 'pending'.
-pub async fn run(pool: PgPool) {
+/// Stops cleanly when shutdown starts.
+pub async fn run(pool: PgPool, mut shutdown: watch::Receiver<bool>) {
     info!("reaper started");
 
+    // Ticks every 10 seconds, no matter how long each check takes.
+    let mut tick = tokio::time::interval(Duration::from_secs(10));
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
     loop {
-        tokio::time::sleep(Duration::from_secs(10)).await;
+        // Wait for the next tick, or stop if shutdown starts.
+        tokio::select! {
+            _ = tick.tick() => {}
+            _ = shutdown.changed() => {
+                info!("reaper stopped");
+                return;
+            }
+        }
 
         let result = sqlx::query(
             "UPDATE deliveries
