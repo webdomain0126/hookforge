@@ -1,13 +1,13 @@
 use std::time::Duration;
 
 use sqlx::PgPool;
-use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
+use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 /// Every 10 seconds, puts stuck 'delivering' messages back to 'pending'.
 /// Stops cleanly when shutdown starts.
-pub async fn run(pool: PgPool, mut shutdown: watch::Receiver<bool>) {
+pub async fn run(pool: PgPool, shutdown: CancellationToken) {
     info!("reaper started");
 
     // Ticks every 10 seconds, no matter how long each check takes.
@@ -18,7 +18,7 @@ pub async fn run(pool: PgPool, mut shutdown: watch::Receiver<bool>) {
         // Wait for the next tick, or stop if shutdown starts.
         tokio::select! {
             _ = tick.tick() => {}
-            _ = shutdown.changed() => {
+            _ = shutdown.cancelled() => {
                 info!("reaper stopped");
                 return;
             }

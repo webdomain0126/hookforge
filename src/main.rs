@@ -17,7 +17,8 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::{postgres::PgPoolOptions, PgPool};
-use tokio::sync::{watch, Notify};
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
@@ -64,8 +65,8 @@ async fn main() {
         .await
         .expect("could not connect to PostgreSQL");
 
-    // A switch every background task watches. false = keep working, true = stop.
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    // One token for "please stop". Every background task gets a copy.
+    let shutdown = CancellationToken::new();
 
     // One rate limiter and one doorbell, shared by all workers.
     let limiter = Arc::new(RateLimiter::new());
@@ -78,10 +79,10 @@ async fn main() {
             pool.clone(),
             limiter.clone(),
             wake.clone(),
-            shutdown_rx.clone(),
+            shutdown.clone(),
         )));
     }
-    tasks.push(tokio::spawn(reaper::run(pool.clone(), shutdown_rx.clone())));
+    tasks.push(tokio::spawn(reaper::run(pool.clone(), shutdown.clone())));
 
     let state = AppState { pool, wake };
 
@@ -104,8 +105,8 @@ async fn main() {
         .await
         .expect("server error");
 
-    // Flip the switch, then wait for every worker AND the reaper to finish.
-    let _ = shutdown_tx.send(true);
+    // Cancel the token, then wait for every worker AND the reaper to finish.
+    shutdown.cancel();
     for t in tasks {
         let _ = t.await;
     }

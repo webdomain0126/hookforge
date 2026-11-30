@@ -3,7 +3,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use sqlx::PgPool;
-use tokio::sync::{watch, Notify};
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
@@ -30,7 +31,7 @@ pub async fn run(
     pool: PgPool,
     limiter: Arc<RateLimiter>,
     wake: Arc<Notify>,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: CancellationToken,
 ) {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
@@ -40,7 +41,7 @@ pub async fn run(
     info!(worker_id, "worker started");
 
     loop {
-        if *shutdown.borrow() {
+        if shutdown.is_cancelled() {
             info!(worker_id, "worker stopped");
             return;
         }
@@ -66,7 +67,7 @@ pub async fn run(
                 // the doorbell rings (new event), shutdown starts, or 5 seconds pass.
                 tokio::select! {
                     _ = wake.notified() => {}
-                    _ = shutdown.changed() => {}
+                    _ = shutdown.cancelled() => {}
                     _ = tokio::time::sleep(IDLE_POLL) => {}
                 }
             }
