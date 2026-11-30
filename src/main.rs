@@ -9,7 +9,7 @@ mod worker;
 use std::sync::Arc;
 
 use axum::{
-    extract::State,
+      extract::{DefaultBodyLimit, State},
     http::StatusCode,
     routing::{get, post},
     Json, Router,
@@ -26,6 +26,10 @@ use ratelimit::RateLimiter;
 
 /// The biggest event payload we accept (64 KB).
 const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
+
+/// The biggest whole request we read at all (80 KB). Bigger requests are
+/// rejected before their body is read, protecting the server's memory.
+const MAX_BODY_BYTES: usize = 80 * 1024;
 
 /// If this many deliveries are already waiting, new events get "503 too busy".
 const MAX_PENDING: i64 = 10_000;
@@ -85,6 +89,7 @@ async fn main() {
         .route("/health", get(health))
         .route("/endpoints", post(create_endpoint))
         .route("/events", post(create_event))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(&addr)
