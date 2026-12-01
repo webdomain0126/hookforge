@@ -17,6 +17,7 @@ An app hands HookForge a message and a receiver URL. HookForge stores it in Post
 - **Per-endpoint rate limits:** never sends more than an endpoint's `max_per_second`
 - **Graceful shutdown:** on Ctrl+C, workers finish their current delivery before exiting
 - **Automatic migrations:** tables are created and updated at startup (`sqlx::migrate!`); already-applied migrations are skipped
+- **Docker:** `docker compose up` starts HookForge with PostgreSQL; the image is built and smoke-tested in CI
 - **CI:** GitHub Actions builds and runs the tests on every push
 
 ## How it works
@@ -53,6 +54,16 @@ Requirements: Rust (stable) and PostgreSQL 18.
 On first start HookForge creates its tables automatically. It listens on `http://127.0.0.1:3000` and starts 4 workers and a reaper.
 
 Prefer not to build it? Download `hookforge.exe` from [Releases](https://github.com/webdomain0126/hookforge/releases), set `DATABASE_URL`, and run it.
+
+### With Docker (one command)
+
+Needs only Docker. This starts HookForge and PostgreSQL 18 together:
+
+```bash
+docker compose up
+```
+
+The API is then at `http://localhost:3000`. The image is also published as `ghcr.io/webdomain0126/hookforge`.
 
 ## API
 

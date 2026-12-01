@@ -1,0 +1,32 @@
+# Start HookForge and its database with one command:
+#   docker compose up
+# The API is then at http://localhost:3000
+services:
+  db:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: hookforge
+      POSTGRES_PASSWORD: hookforge   # local demo only: change it for real use
+      POSTGRES_DB: hookforge
+    volumes:
+      - hookforge-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hookforge"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  hookforge:
+    image: ghcr.io/webdomain0126/hookforge:latest
+    build: .
+    environment:
+      DATABASE_URL: postgres://hookforge:hookforge@db:5432/hookforge
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  hookforge-data:
