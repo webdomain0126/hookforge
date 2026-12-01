@@ -1,9 +1,7 @@
--- Switch all ids from counting numbers to UUIDs (v7: unique and time-ordered).
--- Test data is cleared: this project has no production data yet.
-
-DROP TABLE IF EXISTS delivery_attempts;
-DROP TABLE IF EXISTS deliveries;
-DROP TABLE IF EXISTS endpoints;
+-- HookForge database schema.
+-- Applied automatically at startup by sqlx::migrate!(), which records each
+-- applied file in the _sqlx_migrations table and only runs new ones.
+-- Never edit this file after release: add a new numbered file instead.
 
 CREATE TABLE endpoints (
     id              UUID        PRIMARY KEY DEFAULT uuidv7(),

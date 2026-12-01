@@ -25,7 +25,6 @@ jobs:
 
     env:
       DATABASE_URL: postgres://postgres:postgres@localhost:5432/hookforge
-      PGPASSWORD: postgres
 
     steps:
       - uses: actions/checkout@v4
@@ -33,12 +32,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
-
-      - name: Apply migrations
-        run: |
-          for f in migrations/*.sql; do
-            psql -h localhost -U postgres -d hookforge -v ON_ERROR_STOP=1 -f "$f"
-          done
 
       - name: Build
         run: cargo build --locked

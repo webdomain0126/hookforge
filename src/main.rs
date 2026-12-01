@@ -67,6 +67,14 @@ async fn main() {
         .await
         .expect("could not connect to PostgreSQL");
 
+    // Create or update the tables. Already-applied files are skipped, so this
+    // is safe on every start. The SQL is built into the program at compile time.
+    sqlx::migrate!()
+        .run(&pool)
+        .await
+        .expect("could not run database migrations");
+    info!("database migrations up to date");
+
     // The storekeeper: every database query goes through it.
     let store = PgStore::new(pool);
 
