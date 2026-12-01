@@ -1,73 +1,142 @@
-<p align="center">
-  <img src="banner.svg" alt="Tisa Akhter: languages, algorithms and interfaces that explain themselves" width="100%">
-</p>
+# HookForge
 
-# Hi, I'm Tisa
+[![CI](https://github.com/webdomain0126/hookforge/actions/workflows/ci.yml/badge.svg)](https://github.com/webdomain0126/hookforge/actions/workflows/ci.yml)
 
-I'm a full-stack developer (Next.js, TypeScript, Python, PostgreSQL). I build software where **languages, algorithms and interfaces that explain themselves** meet.
+A reliable webhook delivery service written in Rust.
 
-Most of my current work is about teaching Finnish to Bangla speakers, so my projects speak three languages: **Finnish · বাংলা · English**.
+An app hands HookForge a message and a receiver URL. HookForge stores it in PostgreSQL, signs it with HMAC-SHA256, delivers it, retries with exponential backoff when the receiver is down, and marks it **delivered** or **dead**. No message is lost, even if HookForge crashes mid-delivery.
 
----
+## Features
 
-## Featured work
+- **Durable queue:** every delivery is stored in PostgreSQL before anything is sent
+- **Concurrent workers:** a pool of workers claims jobs with `SELECT … FOR UPDATE SKIP LOCKED`, so no delivery is ever claimed by two workers at once
+- **Signed payloads:** HMAC-SHA256 over `timestamp.body`, so receivers can reject forged, tampered or replayed messages
+- **Retries with backoff:** 30s, 60s, 120s, 240s… capped at 1 hour; marked `dead` after 5 attempts
+- **Attempt log:** every try is recorded with status code, error and duration
+- **Crash recovery:** claims are leases; a reaper returns stuck deliveries to the queue
+- **Per-endpoint rate limits:** never sends more than an endpoint's `max_per_second`
+- **Graceful shutdown:** on Ctrl+C, workers finish their current delivery before exiting
+- **Automatic migrations:** tables are created and updated at startup (`sqlx::migrate!`); already-applied migrations are skipped
+- **CI:** GitHub Actions builds and runs the tests on every push
 
-### 🇫🇮 Suomen Polku: a Finnish course for Bangladeshi learners
-
-A bilingual web course with lessons in Finnish, Bangla and English side by side.
-
-- Localised routes (`/fi/kurssi` ↔ `/en/course`) with next-intl
-- Custom auth: bcrypt hashing and signed JWTs in httpOnly cookies
-- Per-lesson progress tracking with PostgreSQL (Neon) and Prisma
-- Lesson content stored as typed data, with one registry as the source of truth
-
-**Stack:** Next.js · TypeScript · Tailwind CSS · Prisma · PostgreSQL · Vercel
-**Code:** [suomen-polku](https://github.com/webdomain0126/suomen-polku) · **Live:** ADD-YOUR-LIVE-LINK
-
-### 🍽️ Hungrin: AI restaurant growth platform (client work)
-
-I built the backend for a platform used by UK restaurants: REST API, a MongoDB to PostgreSQL migration, authentication, live dashboard data, and an AI chat grounded in each restaurant's own data.
-
-**Live:** [hungrin.com](https://hungrin.com)
-
----
-
-## Building now
-
-### Taivutin: an explainable Finnish verb engine *(in progress)*
-
-Conjugation tables show the answer, not the reason. Taivutin shows every rule as a step, and tells learners *which* rule a wrong answer broke:
+## How it works
 
 ```
-tavata → tava-    remove -ta
-       → tapa-    consonant gradation: v → p (strong grade)
-       → tapaa-   add -a
-       → tapaan   first person: -n
+App ──POST /events──▶ API ──INSERT──▶ PostgreSQL (deliveries: pending)
+                                             │
+                     workers claim with FOR UPDATE SKIP LOCKED
+                                             ▼
+                      sign (HMAC) ──POST──▶ Receiver URL
+                                             │
+               2xx ──▶ delivered    error ──▶ retry with backoff ──▶ dead after 5
 ```
 
-TypeScript, no runtime dependencies, tested against a hand-checked table of real forms. Explanations in Finnish, English and Bangla.
+Delivery is **at-least-once**: a receiver may occasionally get the same message twice (for example after a crash), so receivers should handle duplicates safely.
 
-### Small language experiments *(planned)*
+## Quick start
 
-- **Finnish in Bangla script:** see how Finnish words sound, written in Bangla letters
-- **Vowel harmony playground:** watch a/ä and o/ö endings switch as you type
-- **Finnish typing tutor:** practise ä and ö on any keyboard
+Requirements: Rust (stable) and PostgreSQL 18.
 
----
+1. Create a database named `hookforge`.
+2. Create a `.env` file in the project folder:
 
-## How I work
+   ```
+   DATABASE_URL=postgres://postgres:YOUR_PASSWORD@localhost:5432/hookforge
+   ```
 
-- Small, finished and tested beats big and unfinished
-- Every project gets a real README, real screenshots and an honest list of what it can't do yet
-- Core features work without paid APIs
+3. Run it:
 
-## Toolbox
+   ```bash
+   cargo run
+   ```
 
-**Frontend:** React · Next.js · TypeScript · Tailwind CSS
-**Backend:** Node.js · Express · FastAPI · Flask · REST APIs
-**Data:** PostgreSQL · Prisma · SQL · MongoDB · pandas
-**Other:** NLP workflows · data pipelines · Git · Vercel · Neon
+On first start HookForge creates its tables automatically. It listens on `http://127.0.0.1:3000` and starts 4 workers and a reaper.
 
-## Contact
+Prefer not to build it? Download `hookforge.exe` from [Releases](https://github.com/webdomain0126/hookforge/releases), set `DATABASE_URL`, and run it.
 
-[LinkedIn](https://www.linkedin.com/in/freelancertisa/) · [Upwork](https://www.upwork.com/freelancers/~01e0812d2a47505c90) · webdomain0126@gmail.com
+## API
+
+### Register an endpoint
+
+```bash
+curl -X POST http://127.0.0.1:3000/endpoints \
+  -H "Content-Type: application/json" \
+  -d '{"url":"https://example.com/hook","secret":"0123456789abcdef","max_per_second":10}'
+```
+
+Response `201 Created`: `{"id": 1}`
+
+Rules: `url` must use `https://`, `secret` must be at least 16 characters, `max_per_second` must be 1 to 1000. Invalid input returns `400` with a clear message.
+
+### Send an event
+
+```bash
+curl -X POST http://127.0.0.1:3000/events \
+  -H "Content-Type: application/json" \
+  -d '{"endpoint_id":1,"payload":{"type":"order.paid","order_id":123}}'
+```
+
+Response `202 Accepted`: `{"delivery_id": 1, "status": "pending"}`
+
+An unknown `endpoint_id` returns `404`.
+
+### Health check
+
+`GET /health` returns `ok`.
+
+## Verifying signatures (receiver side)
+
+Every delivery carries two headers:
+
+```
+X-HookForge-Timestamp: 1794990630
+X-HookForge-Signature: v1=732a687ec2de84f1...
+```
+
+The signature is `HMAC-SHA256(secret, "{timestamp}.{raw_body}")` in hex. Example in Python:
+
+```python
+import hashlib, hmac, time
+
+def verify(secret: str, timestamp: str, raw_body: bytes, signature: str) -> bool:
+    expected = "v1=" + hmac.new(
+        secret.encode(), timestamp.encode() + b"." + raw_body, hashlib.sha256
+    ).hexdigest()
+    fresh = abs(time.time() - int(timestamp)) < 300  # reject messages older than 5 minutes
+    return fresh and hmac.compare_digest(expected, signature)
+```
+
+## Project structure
+
+```
+src/
+  main.rs        API routes, startup, graceful shutdown
+  endpoint.rs    endpoint input and validation
+  delivery.rs    delivery status
+  worker.rs      claim, sign, send, log, retry
+  retry.rs       backoff and give-up rules
+  signature.rs   HMAC-SHA256 signing
+  ratelimit.rs   per-endpoint rate limiter
+  reaper.rs      crash recovery
+migrations/      PostgreSQL schema
+```
+
+## Design decisions
+
+- **PostgreSQL as the queue.** One system to run and back up, and `SKIP LOCKED` gives safe concurrent claiming without a separate message broker.
+- **Leases instead of long transactions.** A claim holds a 60-second lease rather than an open database transaction during the HTTP call, so slow receivers don't hold database locks.
+- **Rate limited is not a failure.** A rate-limited delivery is released without counting an attempt, so busy receivers don't push messages toward `dead`.
+
+## Limitations and next steps
+
+Honest notes on what a production version would add:
+
+- Rate limits are in-process; running several HookForge instances would need a shared store such as Redis.
+- Endpoint secrets are stored as plain text; they should be encrypted at rest.
+- The API has no authentication yet.
+- Logging uses `println!`; structured logs with `tracing` would help in production.
+- A Docker image and integration tests against a live database.
+
+## Tech
+
+Rust · Tokio · Axum · SQLx · PostgreSQL · reqwest · Serde · thiserror · HMAC-SHA256 · GitHub Actions
