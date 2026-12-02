@@ -34,8 +34,12 @@ pub async fn run(
             Ok(Some(job)) => {
                 // Too many sends to this endpoint this second? Put it back for later.
                 if !limiter.try_acquire(job.endpoint_id, job.max_per_second as u32) {
-                    if let Err(e) = store.release(job.id).await {
-                        error!(delivery_id = %job.id, error = %e, "could not release delivery");
+                    match store.release(job.id, job.attempts).await {
+                        Ok(true) => {}
+                        Ok(false) => lease_lost(&job),
+                        Err(e) => {
+                            error!(delivery_id = %job.id, error = %e, "could not release delivery")
+                        }
                     }
                     info!(
                         delivery_id = %job.id,
@@ -71,8 +75,10 @@ async fn give_up(store: &PgStore, job: &Job, reason: &str) {
     if let Err(e) = store.record_attempt(job.id, job.attempts, None, Some(reason), 0).await {
         error!(delivery_id = %job.id, error = %e, "could not log attempt");
     }
-    if let Err(e) = store.mark_dead(job.id).await {
-        error!(delivery_id = %job.id, error = %e, "could not mark delivery dead");
+    match store.mark_dead(job.id, job.attempts).await {
+        Ok(true) => {}
+        Ok(false) => lease_lost(job),
+        Err(e) => error!(delivery_id = %job.id, error = %e, "could not mark delivery dead"),
     }
     error!(delivery_id = %job.id, reason, "delivery dead");
 }
@@ -103,6 +109,8 @@ async fn deliver(store: &PgStore, client: &reqwest::Client, job: Job) {
     let result = client
         .post(&job.url)
         .header("Content-Type", "application/json")
+        // Same id on every retry, so receivers can drop duplicates.
+        .header("X-HookForge-Delivery", job.id.to_string())
         .header("X-HookForge-Timestamp", timestamp.to_string())
         .header("X-HookForge-Signature", format!("v1={sig}"))
         .body(body)
@@ -144,7 +152,7 @@ async fn deliver(store: &PgStore, client: &reqwest::Client, job: Job) {
             duration_ms,
             "delivered"
         );
-        store.mark_delivered(job.id).await
+        store.mark_delivered(job.id, job.attempts).await
     } else if retry::after_failure(job.attempts).is_terminal() {
         error!(
             delivery_id = %job.id,
@@ -152,7 +160,7 @@ async fn deliver(store: &PgStore, client: &reqwest::Client, job: Job) {
             error = ?error,
             "delivery dead after max attempts"
         );
-        store.mark_dead(job.id).await
+        store.mark_dead(job.id, job.attempts).await
     } else {
         let wait = retry::backoff(job.attempts);
         warn!(
@@ -162,12 +170,24 @@ async fn deliver(store: &PgStore, client: &reqwest::Client, job: Job) {
             retry_in_secs = wait.as_secs(),
             "delivery failed, will retry"
         );
-        store.schedule_retry(job.id, wait).await
+        store.schedule_retry(job.id, job.attempts, wait).await
     };
 
-    if let Err(e) = saved {
-        error!(delivery_id = %job.id, error = %e, "could not update delivery");
+    match saved {
+        Ok(true) => {}
+        Ok(false) => lease_lost(&job),
+        Err(e) => error!(delivery_id = %job.id, error = %e, "could not update delivery"),
     }
+}
+
+/// Our lease expired and another worker owns this delivery now.
+/// Its result wins; ours is dropped so we never overwrite it.
+fn lease_lost(job: &Job) {
+    warn!(
+        delivery_id = %job.id,
+        attempt = job.attempts,
+        "lease lost: another worker took over this delivery, result dropped"
+    );
 }
 
 /// The full error message, including the cause (for example "blocked: ...").

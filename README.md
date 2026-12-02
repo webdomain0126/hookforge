@@ -14,6 +14,8 @@ An app hands HookForge a message and a receiver URL. HookForge stores it in Post
 - **Retries with backoff:** 30s, 60s, 120s, 240s… capped at 1 hour; marked `dead` after 5 attempts
 - **Attempt log:** every try is recorded with status code, error and duration
 - **Crash recovery:** claims are leases; a reaper returns stuck deliveries to the queue
+- **Fenced writes:** a worker whose lease expired cannot overwrite the result of the worker that took over (`attempts` is the fencing token), proven by a database test
+- **Delivery id header:** `X-HookForge-Delivery` stays the same across retries, so receivers can drop duplicates
 - **Per-endpoint rate limits:** never sends more than an endpoint's `max_per_second`
 - **SSRF protection:** deliveries only go to public internet addresses. URLs are parsed and checked at registration, hostnames are checked again at connect time (stops DNS rebinding), and redirects are never followed
 - **Graceful shutdown:** on Ctrl+C, workers finish their current delivery before exiting
@@ -98,12 +100,15 @@ An unknown `endpoint_id` returns `404`.
 
 ## Verifying signatures (receiver side)
 
-Every delivery carries two headers:
+Every delivery carries three headers:
 
 ```
+X-HookForge-Delivery: 019ad3f2-7c1e-7b4a-9f10-3c2d8e5a6b71
 X-HookForge-Timestamp: 1794990630
 X-HookForge-Signature: v1=732a687ec2de84f1...
 ```
+
+**Duplicates:** delivery is *at least once*. If your "200 OK" is lost on the network, HookForge retries and you receive the same message again. `X-HookForge-Delivery` stays the same on every retry, so store the ids you have processed and skip repeats.
 
 The signature is `HMAC-SHA256(secret, "{timestamp}.{raw_body}")` in hex. Example in Python:
 

@@ -118,18 +118,26 @@ impl PgStore {
         .await
     }
 
+    // ---------- Writes after a claim ----------
+    //
+    // Every write below is "fenced": it only changes the row if this worker still
+    // owns it, i.e. the row is still 'delivering' with the attempts number this
+    // worker claimed. If the lease expired and another worker re-claimed the row,
+    // attempts has moved on, nothing is updated, and the method returns false.
+
     /// Gives a claimed delivery back for 1 second later, without counting an attempt.
-    pub async fn release(&self, id: Uuid) -> Result<(), sqlx::Error> {
+    pub async fn release(&self, id: Uuid, attempt: i32) -> Result<bool, sqlx::Error> {
         sqlx::query(
             "UPDATE deliveries
              SET status = 'pending', attempts = attempts - 1, locked_until = NULL,
                  next_attempt_at = now() + interval '1 second'
-             WHERE id = $1",
+             WHERE id = $1 AND status = 'delivering' AND attempts = $2",
         )
         .bind(id)
+        .bind(attempt)
         .execute(&self.pool)
         .await
-        .map(|_| ())
+        .map(|r| r.rows_affected() > 0)
     }
 
     /// Writes one line in the attempt log.
@@ -156,35 +164,50 @@ impl PgStore {
     }
 
     /// The delivery succeeded.
-    pub async fn mark_delivered(&self, id: Uuid) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE deliveries SET status = 'delivered' WHERE id = $1")
-            .bind(id)
-            .execute(&self.pool)
-            .await
-            .map(|_| ())
+    pub async fn mark_delivered(&self, id: Uuid, attempt: i32) -> Result<bool, sqlx::Error> {
+        sqlx::query(
+            "UPDATE deliveries SET status = 'delivered', locked_until = NULL
+             WHERE id = $1 AND status = 'delivering' AND attempts = $2",
+        )
+        .bind(id)
+        .bind(attempt)
+        .execute(&self.pool)
+        .await
+        .map(|r| r.rows_affected() > 0)
     }
 
     /// The delivery will never succeed.
-    pub async fn mark_dead(&self, id: Uuid) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE deliveries SET status = 'dead' WHERE id = $1")
-            .bind(id)
-            .execute(&self.pool)
-            .await
-            .map(|_| ())
+    pub async fn mark_dead(&self, id: Uuid, attempt: i32) -> Result<bool, sqlx::Error> {
+        sqlx::query(
+            "UPDATE deliveries SET status = 'dead', locked_until = NULL
+             WHERE id = $1 AND status = 'delivering' AND attempts = $2",
+        )
+        .bind(id)
+        .bind(attempt)
+        .execute(&self.pool)
+        .await
+        .map(|r| r.rows_affected() > 0)
     }
 
     /// Try again after `wait`.
-    pub async fn schedule_retry(&self, id: Uuid, wait: Duration) -> Result<(), sqlx::Error> {
+    pub async fn schedule_retry(
+        &self,
+        id: Uuid,
+        attempt: i32,
+        wait: Duration,
+    ) -> Result<bool, sqlx::Error> {
         sqlx::query(
             "UPDATE deliveries
-             SET status = 'pending', next_attempt_at = now() + make_interval(secs => $2)
-             WHERE id = $1",
+             SET status = 'pending', locked_until = NULL,
+                 next_attempt_at = now() + make_interval(secs => $3)
+             WHERE id = $1 AND status = 'delivering' AND attempts = $2",
         )
         .bind(id)
+        .bind(attempt)
         .bind(wait.as_secs_f64())
         .execute(&self.pool)
         .await
-        .map(|_| ())
+        .map(|r| r.rows_affected() > 0)
     }
 
     // ---------- Reaper ----------
@@ -200,5 +223,89 @@ impl PgStore {
         .execute(&self.pool)
         .await
         .map(|r| r.rows_affected())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::postgres::PgPoolOptions;
+
+    /// Connects to DATABASE_URL and applies migrations. Returns None (test skipped)
+    /// when no database is configured, so `cargo test` still works without one.
+    async fn test_store() -> Option<PgStore> {
+        let url = std::env::var("DATABASE_URL").ok()?;
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .acquire_timeout(Duration::from_secs(5))
+            .connect(&url)
+            .await
+            .ok()?;
+        sqlx::migrate!().run(&pool).await.expect("migrations failed");
+        Some(PgStore::new(pool))
+    }
+
+    /// Claims jobs until it gets the one we want (other rows may exist).
+    async fn claim(store: &PgStore, id: Uuid) -> Job {
+        for _ in 0..100 {
+            if let Some(job) = store.claim_next().await.unwrap()
+                && job.id == id
+            {
+                return job;
+            }
+        }
+        panic!("could not claim delivery {id}");
+    }
+
+    #[tokio::test]
+    async fn stale_worker_cannot_overwrite_after_lease_is_lost() {
+        let Some(store) = test_store().await else {
+            eprintln!("skipped: DATABASE_URL not set");
+            return;
+        };
+
+        let endpoint = store
+            .create_endpoint(&NewEndpoint {
+                url: "https://example.com/hook".to_string(),
+                secret: "0123456789abcdef".to_string(),
+                max_per_second: 5,
+            })
+            .await
+            .unwrap();
+        let id = store
+            .create_delivery(endpoint, &serde_json::json!({ "test": "fencing" }))
+            .await
+            .unwrap();
+
+        // Worker A claims it (attempt 1)...
+        let a = claim(&store, id).await;
+        assert_eq!(a.attempts, 1);
+
+        // ...then stalls past its lease. The reaper puts the row back.
+        sqlx::query("UPDATE deliveries SET locked_until = now() - interval '1 second' WHERE id = $1")
+            .bind(id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert!(store.reap_stuck().await.unwrap() >= 1);
+
+        // Worker B claims it again (attempt 2).
+        let b = claim(&store, id).await;
+        assert_eq!(b.attempts, 2);
+
+        // Worker A wakes up: every write with its old ticket is refused.
+        assert!(!store.mark_delivered(id, a.attempts).await.unwrap());
+        assert!(!store.mark_dead(id, a.attempts).await.unwrap());
+        assert!(!store.schedule_retry(id, a.attempts, Duration::from_secs(30)).await.unwrap());
+        assert!(!store.release(id, a.attempts).await.unwrap());
+
+        // Worker B, the current owner, can still finish the job.
+        assert!(store.mark_delivered(id, b.attempts).await.unwrap());
+
+        let status: String = sqlx::query_scalar("SELECT status FROM deliveries WHERE id = $1")
+            .bind(id)
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(status, "delivered");
     }
 }
