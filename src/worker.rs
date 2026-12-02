@@ -6,7 +6,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 use crate::store::{Job, PgStore};
-use crate::{ratelimit::RateLimiter, retry, signature};
+use crate::{net, ratelimit::RateLimiter, retry, signature};
 
 /// When there is no work, check again at least this often (for scheduled retries).
 const IDLE_POLL: Duration = Duration::from_secs(5);
@@ -19,10 +19,8 @@ pub async fn run(
     wake: Arc<Notify>,
     shutdown: CancellationToken,
 ) {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .expect("could not build HTTP client");
+    // Public addresses only, no redirects (SSRF protection).
+    let client = net::http_client(Duration::from_secs(10));
 
     info!(worker_id, "worker started");
 
@@ -87,6 +85,12 @@ async fn deliver(store: &PgStore, client: &reqwest::Client, job: Job) {
         return;
     };
 
+    // Endpoints saved before the SSRF check existed are checked here too.
+    if net::check_url(&job.url).is_err() {
+        give_up(store, &job, "blocked: url is not allowed (must be a public https address)").await;
+        return;
+    }
+
     let timestamp = chrono::Utc::now().timestamp();
 
     let Some(sig) = signature::sign(&job.secret, timestamp, &body) else {
@@ -111,10 +115,16 @@ async fn deliver(store: &PgStore, client: &reqwest::Client, job: Job) {
         Ok(resp) => {
             let code = resp.status().as_u16() as i32;
             let ok = resp.status().is_success();
-            let error = if ok { None } else { Some(format!("HTTP {code}")) };
+            let error = if ok {
+                None
+            } else if resp.status().is_redirection() {
+                Some(format!("HTTP {code} (redirects are not followed)"))
+            } else {
+                Some(format!("HTTP {code}"))
+            };
             (ok, Some(code), error)
         }
-        Err(e) => (false, None, Some(e.to_string())),
+        Err(e) => (false, None, Some(error_chain(&e))),
     };
 
     // 4. Write it in the attempt log.
@@ -158,4 +168,16 @@ async fn deliver(store: &PgStore, client: &reqwest::Client, job: Job) {
     if let Err(e) = saved {
         error!(delivery_id = %job.id, error = %e, "could not update delivery");
     }
+}
+
+/// The full error message, including the cause (for example "blocked: ...").
+fn error_chain(e: &dyn std::error::Error) -> String {
+    let mut msg = e.to_string();
+    let mut source = e.source();
+    while let Some(cause) = source {
+        msg.push_str(": ");
+        msg.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    msg
 }

@@ -1,5 +1,6 @@
 mod delivery;
 mod endpoint;
+mod net;
 mod ratelimit;
 mod reaper;
 mod retry;

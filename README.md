@@ -15,6 +15,7 @@ An app hands HookForge a message and a receiver URL. HookForge stores it in Post
 - **Attempt log:** every try is recorded with status code, error and duration
 - **Crash recovery:** claims are leases; a reaper returns stuck deliveries to the queue
 - **Per-endpoint rate limits:** never sends more than an endpoint's `max_per_second`
+- **SSRF protection:** deliveries only go to public internet addresses. URLs are parsed and checked at registration, hostnames are checked again at connect time (stops DNS rebinding), and redirects are never followed
 - **Graceful shutdown:** on Ctrl+C, workers finish their current delivery before exiting
 - **Automatic migrations:** tables are created and updated at startup (`sqlx::migrate!`); already-applied migrations are skipped
 - **Docker:** `docker compose up` starts HookForge with PostgreSQL; the image is built and smoke-tested in CI
@@ -126,6 +127,7 @@ src/
   delivery.rs    delivery status
   worker.rs      claim, sign, send, log, retry
   retry.rs       backoff and give-up rules
+  net.rs         SSRF protection: public-address checks, safe HTTP client
   signature.rs   HMAC-SHA256 signing
   ratelimit.rs   per-endpoint rate limiter
   reaper.rs      crash recovery

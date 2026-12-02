@@ -1,6 +1,8 @@
 use serde::Deserialize;
 use thiserror::Error;
 
+use crate::net::{self, UrlProblem};
+
 /// The longest URL we accept (1 KB).
 pub const MAX_URL_LEN: usize = 1024;
 
@@ -22,6 +24,15 @@ pub enum ValidationError {
     #[error("url must start with https://")]
     UrlNotHttps,
 
+    #[error("url is not a valid URL with a host")]
+    UrlInvalid,
+
+    #[error("url must not contain a username or password")]
+    UrlHasCredentials,
+
+    #[error("url must point to a public internet address")]
+    UrlPrivateAddress,
+
     #[error("url must be at most 1024 characters")]
     UrlTooLong,
 
@@ -39,13 +50,17 @@ impl NewEndpoint {
     /// Checks the endpoint. Returns Ok(()) if it is valid,
     /// or the first mistake found.
     pub fn validate(&self) -> Result<(), ValidationError> {
-        if !self.url.starts_with("https://") {
-            return Err(ValidationError::UrlNotHttps);
-        }
-
         if self.url.len() > MAX_URL_LEN {
             return Err(ValidationError::UrlTooLong);
         }
+
+        // Parse the URL properly and block private addresses (SSRF protection).
+        net::check_url(&self.url).map_err(|p| match p {
+            UrlProblem::NotHttps => ValidationError::UrlNotHttps,
+            UrlProblem::Invalid | UrlProblem::NoHost => ValidationError::UrlInvalid,
+            UrlProblem::HasCredentials => ValidationError::UrlHasCredentials,
+            UrlProblem::PrivateAddress => ValidationError::UrlPrivateAddress,
+        })?;
 
         if self.secret.len() < MIN_SECRET_LEN {
             return Err(ValidationError::SecretTooShort);
@@ -114,5 +129,19 @@ mod tests {
         let mut ep = good();
         ep.max_per_second = 0;
         assert_eq!(ep.validate(), Err(ValidationError::RateOutOfRange));
+    }
+
+    #[test]
+    fn private_address_url_is_rejected() {
+        let mut ep = good();
+        ep.url = "https://169.254.169.254/latest/meta-data/".to_string();
+        assert_eq!(ep.validate(), Err(ValidationError::UrlPrivateAddress));
+    }
+
+    #[test]
+    fn url_without_host_is_rejected() {
+        let mut ep = good();
+        ep.url = "https://".to_string();
+        assert_eq!(ep.validate(), Err(ValidationError::UrlInvalid));
     }
 }
