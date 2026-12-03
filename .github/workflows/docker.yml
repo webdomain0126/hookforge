@@ -20,8 +20,9 @@ jobs:
       - name: Start HookForge with docker compose
         run: docker compose up -d --build --wait
 
-      # Smoke test: health check, then register an endpoint (proves the
-      # migrations created the tables inside the container).
+      # Smoke test: health check, create an API key with the admin command,
+      # check that requests without a key are refused, then register an
+      # endpoint with the key (proves migrations and auth work in the container).
       - name: Smoke test
         run: |
           for i in $(seq 1 30); do
@@ -29,7 +30,14 @@ jobs:
             sleep 1
           done
           curl -fs http://127.0.0.1:3000/health
+          KEY=$(docker compose exec -T hookforge hookforge create-key --name ci | grep '^hf_')
+          echo "::add-mask::$KEY"
+          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:3000/endpoints \
+            -H 'content-type: application/json' \
+            -d '{"url":"https://example.com/hook","secret":"0123456789abcdef","max_per_second":5}')
+          test "$code" = 401
           curl -fs -X POST http://127.0.0.1:3000/endpoints \
+            -H "Authorization: Bearer $KEY" \
             -H 'content-type: application/json' \
             -d '{"url":"https://example.com/hook","secret":"0123456789abcdef","max_per_second":5}'
 

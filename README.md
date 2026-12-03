@@ -8,6 +8,7 @@ An app hands HookForge a message and a receiver URL. HookForge stores it in Post
 
 ## Features
 
+- **API keys:** every request needs a key; keys are random, stored only as a SHA-256 hash, created and revoked with admin commands, and each endpoint belongs to the key that created it
 - **Durable queue:** every delivery is stored in PostgreSQL before anything is sent
 - **Concurrent workers:** a pool of workers claims jobs with `SELECT … FOR UPDATE SKIP LOCKED`, so no delivery is ever claimed by two workers at once
 - **Signed payloads:** HMAC-SHA256 over `timestamp.body`, so receivers can reject forged, tampered or replayed messages
@@ -68,17 +69,40 @@ docker compose up
 
 The API is then at `http://localhost:3000`. The image is also published as `ghcr.io/webdomain0126/hookforge`.
 
+With Docker, run the admin commands inside the container: `docker compose exec hookforge hookforge create-key --name "Shop A"`.
+
+## API keys
+
+Every API request except `/health` needs a key. There is no public signup: the server owner creates keys on the server.
+
+```bash
+hookforge create-key --name "Shop A"     # prints the key once: hf_...
+hookforge list-keys                      # id, prefix, status, name (never the key)
+hookforge revoke-key <key-id>            # block it now: requests get 401
+```
+
+(With `cargo run`, put the command after `--`: `cargo run -- create-key --name "Shop A"`.)
+
+Send the key on every request:
+
+```
+Authorization: Bearer hf_...
+```
+
+HookForge keeps only a SHA-256 hash of each key, so the key is shown once and cannot be recovered; a leaked database cannot be used to call the API. Each endpoint belongs to the key that created it: another key sending to it gets `404`, the same as an endpoint that does not exist.
+
 ## API
 
 ### Register an endpoint
 
 ```bash
 curl -X POST http://127.0.0.1:3000/endpoints \
+  -H "Authorization: Bearer $HOOKFORGE_KEY" \
   -H "Content-Type: application/json" \
   -d '{"url":"https://example.com/hook","secret":"0123456789abcdef","max_per_second":10}'
 ```
 
-Response `201 Created`: `{"id": 1}`
+Response `201 Created`: `{"id": "019ad3f2-7c1e-7b4a-9f10-3c2d8e5a6b71"}`
 
 Rules: `url` must use `https://`, `secret` must be at least 16 characters, `max_per_second` must be 1 to 1000. Invalid input returns `400` with a clear message.
 
@@ -86,13 +110,14 @@ Rules: `url` must use `https://`, `secret` must be at least 16 characters, `max_
 
 ```bash
 curl -X POST http://127.0.0.1:3000/events \
+  -H "Authorization: Bearer $HOOKFORGE_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"endpoint_id":1,"payload":{"type":"order.paid","order_id":123}}'
+  -d '{"endpoint_id":"019ad3f2-7c1e-7b4a-9f10-3c2d8e5a6b71","payload":{"type":"order.paid","order_id":123}}'
 ```
 
-Response `202 Accepted`: `{"delivery_id": 1, "status": "pending"}`
+Response `202 Accepted`: `{"delivery_id": "019ad3f4-...", "status": "pending"}`
 
-An unknown `endpoint_id` returns `404`.
+An unknown `endpoint_id`, or one that belongs to another key, returns `404`. A missing or invalid key returns `401`.
 
 ### Health check
 
@@ -128,6 +153,9 @@ def verify(secret: str, timestamp: str, raw_body: bytes, signature: str) -> bool
 ```
 src/
   main.rs        API routes, startup, graceful shutdown
+  apikey.rs      API keys: generate, hash, check on every request
+  commands.rs    admin commands: create-key, list-keys, revoke-key
+  store.rs       all database access (the DAO)
   endpoint.rs    endpoint input and validation
   delivery.rs    delivery status
   worker.rs      claim, sign, send, log, retry
@@ -151,9 +179,9 @@ Honest notes on what a production version would add:
 
 - Rate limits are in-process; running several HookForge instances would need a shared store such as Redis.
 - Endpoint secrets are stored as plain text; they should be encrypted at rest.
-- The API has no authentication yet.
-- Logging uses `println!`; structured logs with `tracing` would help in production.
-- A Docker image and integration tests against a live database.
+- The pending-delivery limit (10,000) is shared by all keys; one busy customer can fill it for everyone. A per-key limit is next.
+- Keys never expire on their own; rotation means creating a new key and revoking the old one.
+- More end-to-end tests with a fake receiver (delivery, retry and signature checked over real HTTP).
 
 ## Tech
 

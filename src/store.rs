@@ -21,10 +21,20 @@ pub struct Job {
     pub payload: Value,
 }
 
+/// One API key as `list-keys` shows it (never the key itself).
+#[derive(Debug, sqlx::FromRow)]
+pub struct ApiKeyInfo {
+    pub id: Uuid,
+    pub name: String,
+    pub key_prefix: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub revoked_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
 /// Why saving a new event can fail.
 #[derive(Debug)]
 pub enum CreateDeliveryError {
-    /// The endpoint id does not exist.
+    /// The endpoint does not exist, or belongs to another API key.
     EndpointNotFound,
     /// Any other database problem.
     Database(sqlx::Error),
@@ -43,16 +53,21 @@ impl PgStore {
 
     // ---------- Endpoints ----------
 
-    /// Saves a new endpoint and returns its id.
-    pub async fn create_endpoint(&self, new: &NewEndpoint) -> Result<Uuid, sqlx::Error> {
+    /// Saves a new endpoint, owned by the API key that created it, and returns its id.
+    pub async fn create_endpoint(
+        &self,
+        api_key_id: Uuid,
+        new: &NewEndpoint,
+    ) -> Result<Uuid, sqlx::Error> {
         sqlx::query_scalar(
-            "INSERT INTO endpoints (url, secret, max_per_second)
-             VALUES ($1, $2, $3)
+            "INSERT INTO endpoints (url, secret, max_per_second, api_key_id)
+             VALUES ($1, $2, $3, $4)
              RETURNING id",
         )
         .bind(&new.url)
         .bind(&new.secret)
         .bind(new.max_per_second as i32)
+        .bind(api_key_id)
         .fetch_one(&self.pool)
         .await
     }
@@ -66,33 +81,68 @@ impl PgStore {
             .await
     }
 
-    /// Saves a new delivery as 'pending' and returns its id.
+    /// Saves a new delivery as 'pending' and returns its id. The endpoint must
+    /// belong to the caller's API key: someone else's endpoint is "not found",
+    /// exactly like one that does not exist, so ids cannot be probed.
     pub async fn create_delivery(
         &self,
+        api_key_id: Uuid,
         endpoint_id: Uuid,
         payload: &Value,
     ) -> Result<Uuid, CreateDeliveryError> {
         sqlx::query_scalar(
             "INSERT INTO deliveries (endpoint_id, payload)
-             VALUES ($1, $2)
+             SELECT id, $3 FROM endpoints
+             WHERE id = $1 AND api_key_id = $2
              RETURNING id",
         )
         .bind(endpoint_id)
+        .bind(api_key_id)
         .bind(payload)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(CreateDeliveryError::Database)?
+        .ok_or(CreateDeliveryError::EndpointNotFound)
+    }
+
+    // ---------- API keys ----------
+
+    /// Saves a new key (its hash and prefix, never the key) and returns its id.
+    pub async fn create_api_key(&self, name: &str, prefix: &str, hash: &str) -> Result<Uuid, sqlx::Error> {
+        sqlx::query_scalar(
+            "INSERT INTO api_keys (name, key_prefix, key_hash) VALUES ($1, $2, $3) RETURNING id",
+        )
+        .bind(name)
+        .bind(prefix)
+        .bind(hash)
         .fetch_one(&self.pool)
         .await
-        .map_err(|e| {
-            let missing_endpoint = e
-                .as_database_error()
-                .map(|d| d.is_foreign_key_violation())
-                .unwrap_or(false);
+    }
 
-            if missing_endpoint {
-                CreateDeliveryError::EndpointNotFound
-            } else {
-                CreateDeliveryError::Database(e)
-            }
-        })
+    /// The id of the active (not revoked) key with this hash, if any.
+    pub async fn find_api_key(&self, hash: &str) -> Result<Option<Uuid>, sqlx::Error> {
+        sqlx::query_scalar("SELECT id FROM api_keys WHERE key_hash = $1 AND revoked_at IS NULL")
+            .bind(hash)
+            .fetch_optional(&self.pool)
+            .await
+    }
+
+    /// Every key, newest first, for `list-keys`.
+    pub async fn list_api_keys(&self) -> Result<Vec<ApiKeyInfo>, sqlx::Error> {
+        sqlx::query_as::<_, ApiKeyInfo>(
+            "SELECT id, name, key_prefix, created_at, revoked_at FROM api_keys ORDER BY created_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await
+    }
+
+    /// Blocks a key immediately. Returns false if there is no such active key.
+    pub async fn revoke_api_key(&self, id: Uuid) -> Result<bool, sqlx::Error> {
+        sqlx::query("UPDATE api_keys SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map(|r| r.rows_affected() > 0)
     }
 
     // ---------- Deliveries: worker side ----------
@@ -263,8 +313,10 @@ mod tests {
             return;
         };
 
+        let key = crate::apikey::generate();
+        let key_id = store.create_api_key("test", &key.prefix, &key.hash).await.unwrap();
         let endpoint = store
-            .create_endpoint(&NewEndpoint {
+            .create_endpoint(key_id, &NewEndpoint {
                 url: "https://example.com/hook".to_string(),
                 secret: "0123456789abcdef".to_string(),
                 max_per_second: 5,
@@ -272,7 +324,7 @@ mod tests {
             .await
             .unwrap();
         let id = store
-            .create_delivery(endpoint, &serde_json::json!({ "test": "fencing" }))
+            .create_delivery(key_id, endpoint, &serde_json::json!({ "test": "fencing" }))
             .await
             .unwrap();
 
@@ -307,5 +359,56 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(status, "delivered");
+    }
+
+    #[tokio::test]
+    async fn a_key_cannot_use_another_keys_endpoint() {
+        let Some(store) = test_store().await else {
+            eprintln!("skipped: DATABASE_URL not set");
+            return;
+        };
+
+        let a = crate::apikey::generate();
+        let b = crate::apikey::generate();
+        let key_a = store.create_api_key("shop a", &a.prefix, &a.hash).await.unwrap();
+        let key_b = store.create_api_key("shop b", &b.prefix, &b.hash).await.unwrap();
+
+        let endpoint_of_a = store
+            .create_endpoint(key_a, &NewEndpoint {
+                url: "https://example.com/a".to_string(),
+                secret: "0123456789abcdef".to_string(),
+                max_per_second: 5,
+            })
+            .await
+            .unwrap();
+
+        // Shop B sends an event to Shop A's endpoint: treated as not found.
+        let stolen = store
+            .create_delivery(key_b, endpoint_of_a, &serde_json::json!({ "x": 1 }))
+            .await;
+        assert!(matches!(stolen, Err(CreateDeliveryError::EndpointNotFound)));
+
+        // Shop A, the owner, can.
+        assert!(store
+            .create_delivery(key_a, endpoint_of_a, &serde_json::json!({ "x": 1 }))
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn revoked_key_is_no_longer_found() {
+        let Some(store) = test_store().await else {
+            eprintln!("skipped: DATABASE_URL not set");
+            return;
+        };
+
+        let k = crate::apikey::generate();
+        let id = store.create_api_key("to revoke", &k.prefix, &k.hash).await.unwrap();
+
+        assert_eq!(store.find_api_key(&k.hash).await.unwrap(), Some(id));
+        assert!(store.revoke_api_key(id).await.unwrap());
+        assert_eq!(store.find_api_key(&k.hash).await.unwrap(), None);
+        // Revoking twice reports that there was nothing left to revoke.
+        assert!(!store.revoke_api_key(id).await.unwrap());
     }
 }

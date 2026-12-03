@@ -1,3 +1,5 @@
+mod apikey;
+mod commands;
 mod delivery;
 mod endpoint;
 mod net;
@@ -11,7 +13,7 @@ mod worker;
 use std::sync::Arc;
 
 use axum::{
-    extract::{DefaultBodyLimit, State},
+    extract::{DefaultBodyLimit, FromRef, State},
     http::StatusCode,
     routing::{get, post},
     Json, Router,
@@ -24,6 +26,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
+use apikey::ApiKey;
 use endpoint::NewEndpoint;
 use ratelimit::RateLimiter;
 use store::{CreateDeliveryError, PgStore};
@@ -49,12 +52,20 @@ struct AppState {
     wake: Arc<Notify>,
 }
 
+/// Lets the API-key check get the store out of the app state.
+impl FromRef<AppState> for PgStore {
+    fn from_ref(state: &AppState) -> Self {
+        state.store.clone()
+    }
+}
+
 #[tokio::main]
 async fn main() {
     dotenvy::dotenv().ok();
 
     // Turn on structured logging: time, level and details on every line.
-    tracing_subscriber::fmt::init();
+    // Logs go to stderr, so a command's own output (like a new key) stays clean.
+    tracing_subscriber::fmt().with_writer(std::io::stderr).init();
 
     let database_url = std::env::var("DATABASE_URL")
         .expect("DATABASE_URL must be set");
@@ -78,6 +89,13 @@ async fn main() {
 
     // The storekeeper: every database query goes through it.
     let store = PgStore::new(pool);
+
+    // `hookforge create-key ...` and friends: do the job and exit, no server.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if !args.is_empty() {
+        let code = commands::run(&store, &args).await;
+        std::process::exit(code);
+    }
 
     // One token for "please stop". Every background task gets a copy.
     let shutdown = CancellationToken::new();
@@ -168,6 +186,7 @@ fn api_error(status: StatusCode, message: &str) -> (StatusCode, Json<Value>) {
 
 async fn create_endpoint(
     State(state): State<AppState>,
+    ApiKey(key_id): ApiKey,
     Json(new): Json<NewEndpoint>,
 ) -> ApiResult {
     if let Err(e) = new.validate() {
@@ -175,7 +194,7 @@ async fn create_endpoint(
         return Err(api_error(StatusCode::BAD_REQUEST, &e.to_string()));
     }
 
-    let id = state.store.create_endpoint(&new).await.map_err(|e| {
+    let id = state.store.create_endpoint(key_id, &new).await.map_err(|e| {
         error!(error = %e, "database error while saving endpoint");
         api_error(StatusCode::INTERNAL_SERVER_ERROR, "database error")
     })?;
@@ -193,6 +212,7 @@ struct NewEvent {
 
 async fn create_event(
     State(state): State<AppState>,
+    ApiKey(key_id): ApiKey,
     Json(event): Json<NewEvent>,
 ) -> ApiResult {
     // 1. Too big? Reject it before it reaches the database.
@@ -222,7 +242,7 @@ async fn create_event(
     // 3. Save it.
     let id = state
         .store
-        .create_delivery(event.endpoint_id, &event.payload)
+        .create_delivery(key_id, event.endpoint_id, &event.payload)
         .await
         .map_err(|e| match e {
             CreateDeliveryError::EndpointNotFound => {
